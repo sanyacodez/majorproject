@@ -1,32 +1,52 @@
 const { spawn } = require('child_process');
 const path = require('path');
 const fs = require('fs').promises;
+const Content = require('../models/Content');
+const mongoose = require('mongoose');
+const fsSync = require('fs');
 
 class AdvancedQuizService {
     constructor() {
-        this.pythonScriptPath = path.join(__dirname, 'simple_quiz_generator.py');
-        this.pythonEnvPath = path.join(__dirname, '..', 'venv', 'Scripts', 'python.exe'); // Windows
-        this.fallbackPythonPath = 'python3'; // Unix-like systems
+        // Use the ML-based advanced generator
+        this.pythonScriptPath = path.join(__dirname, 'advanced_quiz_generator.py');
+        this.pythonEnvPath = path.join(__dirname, '..', 'venv', 'Scripts', 'python.exe'); // Windows venv
+        this.fallbackPythonPath = 'python'; // try 'python' then 'python3' later
     }
 
     /**
      * Check if Python environment is available
      */
     async checkPythonEnvironment() {
-        try {
-            // Try Windows path first
-            await fs.access(this.pythonEnvPath);
-            return this.pythonEnvPath;
-        } catch {
-            // Try system python3
-            return this.fallbackPythonPath;
+        // Try venv python first, then 'python', then 'python3'
+        const candidates = [this.pythonEnvPath, 'python', 'python3'];
+        for (const candidate of candidates) {
+            try {
+                // quick existence check for absolute path; otherwise attempt spawn --version
+                if (path.isAbsolute(candidate)) {
+                    await fs.access(candidate);
+                    return candidate;
+                }
+                // try to spawn candidate --version to see if available
+                await new Promise((resolve, reject) => {
+                    const p = spawn(candidate, ['--version']);
+                    let stderr = '';
+                    p.stderr.on('data', d => stderr += d.toString());
+                    p.on('error', () => reject(new Error('exec failed')));
+                    p.on('close', code => code === 0 ? resolve() : resolve());
+                });
+                return candidate;
+            } catch (e) {
+                // try next
+            }
         }
+        // return fallback
+        return this.fallbackPythonPath;
     }
 
     /**
      * Execute Python script with arguments
      */
-    async executePythonScript(pythonPath, args) {
+    async executePythonScript(pythonPath, args = [], inputData = null) {
         return new Promise((resolve, reject) => {
             const pythonProcess = spawn(pythonPath, args, {
                 stdio: ['pipe', 'pipe', 'pipe'],
@@ -35,6 +55,15 @@ class AdvancedQuizService {
 
             let stdout = '';
             let stderr = '';
+
+            if (inputData) {
+                try {
+                    pythonProcess.stdin.write(JSON.stringify(inputData));
+                } catch (e) {
+                    // ignore write errors
+                }
+                pythonProcess.stdin.end();
+            }
 
             pythonProcess.stdout.on('data', (data) => {
                 stdout += data.toString();
@@ -46,7 +75,7 @@ class AdvancedQuizService {
 
             pythonProcess.on('close', (code) => {
                 if (code === 0) {
-                    resolve(stdout);
+                    resolve({ stdout, stderr });
                 } else {
                     reject(new Error(`Python script failed with code ${code}: ${stderr}`));
                 }
@@ -63,63 +92,105 @@ class AdvancedQuizService {
      */
     async generateColdStartQuiz(topics, perTopicQuestions = 8) {
         try {
-            console.log('🔍 Generating cold-start quiz for topics:', topics);
+            console.log('🔍 Generating cold-start quiz (ML) for topics:', topics);
 
-            // Prefer ML-enhanced generator for higher quality questions
-            const enhancedQuizService = require('./enhancedQuizService');
-
-            let questions = [];
-            for (const topic of topics) {
+            // Fetch content documents for the requested topics if DB is connected
+            let contents = [];
+            if (mongoose.connection.readyState === 1) {
                 try {
-                    const mlQs = await enhancedQuizService.generateHighQualityQuestions([topic], 'medium', perTopicQuestions);
-                    // Ensure fields match our schema expectations
-                    const normalized = mlQs.map(q => ({
-                        question: q.question,
-                        options: q.options,
-                        correctAnswer: q.correctAnswer || q.options?.[0],
-                        difficulty: q.difficulty || 'medium',
-                        topic: q.topic || topic,
-                        subtopic: q.subtopic || topic,
-                        skill: q.skill || q.bloom_level || 'understand',
-                        source: q.source || 'ml_enhanced'
-                    }));
-                    questions = questions.concat(normalized);
-                } catch (mlError) {
-                    console.warn(`ML generation failed for ${topic}, using enhanced fallback:`, mlError.message);
-                    // Enhanced fallback with better questions
-                    const enhancedFallback = this._generateEnhancedQuestions(topic, perTopicQuestions);
-                    questions = questions.concat(enhancedFallback);
+                    contents = await Content.find({ subject: { $in: topics } }).lean();
+                } catch (e) {
+                    console.warn('Content.find() failed, will attempt local data fallback:', e && e.message ? e.message : e);
+                    contents = [];
+                }
+            } else {
+                console.warn('MongoDB not connected (state=' + mongoose.connection.readyState + '), using local data fallback');
+            }
+
+            if (!contents || contents.length === 0) {
+                // Try to load matching markdown files from data/ as a fallback
+                try {
+                    const dataDir = path.join(__dirname, '..', 'data');
+                    const files = fsSync.readdirSync(dataDir).filter(f => f.endsWith('.md') || f.endsWith('.txt') || f.endsWith('.markdown'));
+                    const matches = [];
+                    for (const file of files) {
+                        const full = path.join(dataDir, file);
+                        try {
+                            const txt = fsSync.readFileSync(full, { encoding: 'utf8' });
+                            // simple match: filename contains topic or content contains topic name
+                            for (const t of topics) {
+                                const key = t.toLowerCase().replace(/[^a-z0-9]+/g, ' ');
+                                if (file.toLowerCase().includes(t.toLowerCase()) || txt.toLowerCase().includes(key)) {
+                                    matches.push({ transcript: txt, chunks: txt.split(/\n\n+/) });
+                                    break;
+                                }
+                            }
+                        } catch (e) {
+                            // ignore file read errors
+                        }
+                    }
+                    if (matches.length) contents = matches;
+                } catch (e) {
+                    console.warn('Local data fallback failed:', e && e.message ? e.message : e);
                 }
             }
 
-            console.log(`✅ Generated ${questions.length} questions from ${topics.length} topics`);
-            return questions;
+            // Build a single aggregated text payload from transcripts/chunks/description
+            const combined = contents.map(c => c.transcript || (c.chunks && c.chunks.join(' ')) || c.description || '').join('\n\n');
+            const payload = { transcript: combined, chunks: contents.flatMap(c => c.chunks || []) };
 
+            const pythonPath = await this.checkPythonEnvironment();
+            process.env.PYTHONUTF8 = '1';
+            process.env.PYTHONIOENCODING = 'utf-8';
+
+            // Ask generator for up to topics.length * perTopicQuestions (cap to reasonable limit)
+            const maxQs = Math.min(200, Math.max(perTopicQuestions * topics.length, perTopicQuestions));
+            const { stdout, stderr } = await this.executePythonScript(pythonPath, [this.pythonScriptPath, '--max', String(maxQs)], payload);
+            if (stderr && stderr.trim()) console.warn('advanced_quiz_generator stderr:', stderr.trim());
+
+            let parsed = [];
+            try {
+                parsed = JSON.parse(stdout.trim() || '[]');
+            } catch (e) {
+                console.error('Failed to parse generator output:', e.message);
+                console.error('Generator stdout:', stdout);
+                // fallback
+                const fallback = [];
+                for (const t of topics) fallback.push(...this._generateEnhancedQuestions(t, perTopicQuestions));
+                return fallback;
+            }
+
+            // Map generator format to our expected schema and filter by confidence
+            const questions = parsed.map(q => ({
+                question: q.stem || q.question || q.prompt || '',
+                options: q.options || q.choices || [],
+                correctAnswer: (q.options && typeof q.correctIndex === 'number') ? (q.options[q.correctIndex] || q.options[0]) : q.correctAnswer || (q.options && q.options[0]) || null,
+                difficulty: q.difficulty || 'medium',
+                topic: topics.length === 1 ? topics[0] : (q.topic || topics[0]),
+                subtopic: q.subtopic || null,
+                skill: q.skill || 'understand',
+                source: q.generatedBy || 'advanced_quiz_generator.py',
+                confidence: typeof q.confidence === 'number' ? q.confidence : 0.5
+            })).filter(q => q.question && q.options && q.options.length >= 2 && q.confidence >= 0.3);
+
+            // If not enough questions, pad with enhanced templates
+            if (questions.length < perTopicQuestions * topics.length) {
+                console.warn(`Generator returned ${questions.length} questions, expected ${perTopicQuestions * topics.length}. Padding with templates.`);
+                for (const t of topics) {
+                    const needed = Math.max(0, perTopicQuestions - questions.filter(x => x.topic === t).length);
+                    if (needed > 0) questions.push(...this._generateEnhancedQuestions(t, needed));
+                }
+            }
+
+            // Trim to requested count (distribute across topics if multiple)
+            const final = questions.slice(0, perTopicQuestions * topics.length);
+            console.log(`✅ Generated ${final.length} ML questions for topics: ${topics}`);
+            return final;
         } catch (error) {
-            console.error('❌ Error generating cold-start quiz:', error);
-            console.warn('⚠️ Using fallback simple generator due to ML error');
-            
-            // Fallback: build very simple MCQs to avoid hard failures
+            console.error('❌ Error generating cold-start quiz (ML):', error && error.stack ? error.stack : error);
+            // fallback to templates
             const fallback = [];
-            for (const topic of topics) {
-                for (let i = 0; i < perTopicQuestions; i++) {
-                    fallback.push({
-                        question: `${topic}: Which of the following is correct?`,
-                        options: [
-                            `${topic} key concept`,
-                            `${topic} unrelated term`,
-                            `${topic} misconception`,
-                            `${topic} noise`
-                        ],
-                        correctAnswer: `${topic} key concept`,
-                        difficulty: 'easy',
-                        topic: topic,
-                        subtopic: topic,
-                        skill: 'remember',
-                        source: 'fallback_simple'
-                    });
-                }
-            }
+            for (const t of topics) fallback.push(...this._generateEnhancedQuestions(t, perTopicQuestions));
             return fallback;
         }
     }
@@ -322,66 +393,58 @@ class AdvancedQuizService {
      */
     async generateAdaptiveQuiz(mcqBank, studentPerformance, totalQuestions = 12, difficultyMix = [0.3, 0.5, 0.2]) {
         try {
-            console.log('🧠 Generating adaptive quiz based on student performance');
-            
-            const pythonPath = await this.checkPythonEnvironment();
-            
-            // Create a temporary input file for complex data
-            const inputData = {
-                mcq_bank: mcqBank,
-                student_perf: studentPerformance,
-                total_q: totalQuestions,
-                difficulty_mix: difficultyMix
-            };
-            
-            const tempInputPath = path.join(__dirname, 'temp_adaptive_input.json');
-            await fs.writeFile(tempInputPath, JSON.stringify(inputData));
+            console.log('🧠 Generating adaptive quiz (ML-backed) based on student performance');
 
-            // Create a Python script for adaptive quiz generation
-            const adaptiveScript = `
-import sys
-import json
-import os
-sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+            // If we have an existing MCQ bank, use it as a base; otherwise generate fresh pool from content
+            let pool = Array.isArray(mcqBank) ? mcqBank.slice() : [];
+            if (pool.length < totalQuestions) {
+                // Attempt to build pool from content for subjects found in mcqBank or from studentPerformance topics
+                const topics = Object.keys(studentPerformance.topic || {});
+                // fallback to a generic topic if none
+                const seedTopics = topics.length ? topics : ['General'];
+                const fresh = await this.generateColdStartQuiz(seedTopics, Math.max(totalQuestions, 20));
+                pool = pool.concat(fresh);
+            }
 
-from simple_quiz_generator import SimpleQuizGenerator
+            // Simple selection strategy: prefer higher-confidence and vary difficulty
+            // Normalize confidence (if missing assume 0.5)
+            pool = pool.map(q => ({ ...q, confidence: typeof q.confidence === 'number' ? q.confidence : (q.conf || 0.5) }));
+            pool.sort((a, b) => b.confidence - a.confidence);
 
-def main():
-    with open('${tempInputPath.replace(/\\/g, '\\\\')}', 'r', encoding='utf-8') as f:
-        data = json.load(f)
-    
-    generator = SimpleQuizGenerator()
-    adaptive_quiz = generator.build_adaptive_quiz(
-        data['mcq_bank'],
-        data['student_perf'],
-        data['total_q'],
-        tuple(data['difficulty_mix'])
-    )
-    
-    print(json.dumps(adaptive_quiz, indent=2, ensure_ascii=False))
+            // Select top N but try to respect difficultyMix (easy, medium, hard)
+            const easyCount = Math.round(totalQuestions * difficultyMix[0]);
+            const mediumCount = Math.round(totalQuestions * difficultyMix[1]);
+            const hardCount = totalQuestions - easyCount - mediumCount;
 
-if __name__ == "__main__":
-    main()
-`;
+            const byDifficulty = { easy: [], medium: [], hard: [] };
+            pool.forEach(q => {
+                const d = (q.difficulty || 'medium').toLowerCase();
+                if (d === 'easy') byDifficulty.easy.push(q);
+                else if (d === 'hard') byDifficulty.hard.push(q);
+                else byDifficulty.medium.push(q);
+            });
 
-            const adaptiveScriptPath = path.join(__dirname, 'temp_adaptive_generator.py');
-            await fs.writeFile(adaptiveScriptPath, adaptiveScript);
+            const pick = (arr, n) => arr.slice(0, n);
+            let selected = [];
+            selected = selected.concat(pick(byDifficulty.easy, easyCount));
+            selected = selected.concat(pick(byDifficulty.medium, mediumCount));
+            selected = selected.concat(pick(byDifficulty.hard, hardCount));
 
-            process.env.PYTHONUTF8 = '1';
-            process.env.PYTHONIOENCODING = 'utf-8';
-            const result = await this.executePythonScript(pythonPath, [adaptiveScriptPath]);
+            // If we still don't have enough, top-up from pool
+            if (selected.length < totalQuestions) {
+                const needed = totalQuestions - selected.length;
+                const remaining = pool.filter(p => !selected.includes(p));
+                selected = selected.concat(remaining.slice(0, needed));
+            }
 
-            // Clean up temporary files
-            await fs.unlink(tempInputPath).catch(() => {});
-            await fs.unlink(adaptiveScriptPath).catch(() => {});
+            // Ensure final size
+            selected = selected.slice(0, totalQuestions);
 
-            const questions = JSON.parse(result.trim());
-            console.log(`✅ Generated ${questions.length} adaptive questions`);
-            return questions;
-
+            console.log(`✅ Selected ${selected.length} adaptive questions (confidence-ranked)`);
+            return selected;
         } catch (error) {
-            console.error('❌ Error generating adaptive quiz:', error);
-            throw new Error(`Failed to generate adaptive quiz: ${error.message}`);
+            console.error('❌ Error generating adaptive quiz (ML):', error && error.stack ? error.stack : error);
+            throw error;
         }
     }
 

@@ -57,9 +57,25 @@ router.get('/advanced/generate', async (req, res) => {
                 generationMethod: 'ai_generated'
             };
         } else if (quizType === 'adaptive') {
-            // Use existing adaptive quiz generation
+            // Use existing adaptive quiz generation. If DB / adaptive generation fails, fall back to ML cold-start generator
             const quizService = require('../services/quizService');
-            quiz = await quizService.generateAdaptiveQuiz(subject, userId, parseInt(totalQuestions));
+            try {
+                quiz = await quizService.generateAdaptiveQuiz(subject, userId, parseInt(totalQuestions));
+            } catch (err) {
+                console.error('Adaptive generation failed, falling back to ML cold-start:', err && err.stack ? err.stack : err);
+                // Attempt ML cold-start directly (won't persist to DB if DB is unavailable)
+                const advancedQuizService = require('../services/advancedQuizService');
+                const questions = await advancedQuizService.generateColdStartQuiz([subject], parseInt(totalQuestions));
+                // Return a transient quiz object (not saved)
+                quiz = {
+                    _id: null,
+                    subject: subject,
+                    title: `${subject} Adaptive (fallback) - ${new Date().toLocaleDateString()}`,
+                    questions: questions,
+                    quizType: 'adaptive',
+                    generationMethod: 'ml_fallback'
+                };
+            }
         } else {
             return res.status(400).json({ 
                 success: false, 
